@@ -1,0 +1,419 @@
+diff --git a/Ghostgram/GGCore/Sources/Settings/GGMigrations.swift b/Ghostgram/GGCore/Sources/Settings/GGMigrations.swift
+--- a/Ghostgram/GGCore/Sources/Settings/GGMigrations.swift
++++ b/Ghostgram/GGCore/Sources/Settings/GGMigrations.swift
+@@ -222,7 +222,12 @@
+         if groupIdentifier == nil, let bundleIdentifier = Bundle.main.bundleIdentifier {
+             groupIdentifier = "group.\(bundleIdentifier)"
+         }
+-        if let groupIdentifier = groupIdentifier, let group = UserDefaults(suiteName: groupIdentifier) {
++        // UserDefaults(suiteName:) for an app group the process is not entitled to does not
++        // return nil on every OS, and synchronizing that suite can stall launch. Skip it when
++        // the group container itself is missing.
++        if let groupIdentifier = groupIdentifier,
++           FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier) != nil,
++           let group = UserDefaults(suiteName: groupIdentifier) {
+             stores.append(group)
+         }
+         return GGLegacyDefaults(stores: stores)
+diff --git a/Telegram/BUILD b/Telegram/BUILD
+--- a/Telegram/BUILD
++++ b/Telegram/BUILD
+@@ -1287,6 +1287,7 @@
+     ],
+     deps = [
+         "//submodules/TelegramUI:TelegramUI",
++        "//submodules/TelegramCore",
+         "//submodules/PasscodeCore",
+         ":NotificationContentExtensionLink",
+     ],
+diff --git a/Telegram/BroadcastUpload/BroadcastUploadExtension.swift b/Telegram/BroadcastUpload/BroadcastUploadExtension.swift
+--- a/Telegram/BroadcastUpload/BroadcastUploadExtension.swift
++++ b/Telegram/BroadcastUpload/BroadcastUploadExtension.swift
+@@ -323,12 +323,7 @@
+         let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
+ 
+         let appGroupName = "group.\(baseAppBundleId)"
+-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-
+-        guard let appGroupUrl = maybeAppGroupUrl else {
+-            self.finishWithError()
+-            return
+-        }
++        let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+ 
+         let rootPath = rootPathForBasePath(appGroupUrl.path)
+         
+diff --git a/Telegram/NotificationContent/NotificationViewController.swift b/Telegram/NotificationContent/NotificationViewController.swift
+--- a/Telegram/NotificationContent/NotificationViewController.swift
++++ b/Telegram/NotificationContent/NotificationViewController.swift
+@@ -3,6 +3,7 @@
+ import UserNotifications
+ import UserNotificationsUI
+ import TelegramUI
++import TelegramCore
+ import BuildConfig
+ 
+ @objc(NotificationViewController)
+@@ -27,11 +28,7 @@
+             
+             let appGroupName = "group.\(baseAppBundleId)"
+             try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+-            let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-            
+-            guard let appGroupUrl = maybeAppGroupUrl else {
+-                return
+-            }
++            let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+             
+             let rootPath = appGroupUrl.path + "/telegram-data"
+             
+diff --git a/Telegram/NotificationService/Sources/NotificationService.swift b/Telegram/NotificationService/Sources/NotificationService.swift
+--- a/Telegram/NotificationService/Sources/NotificationService.swift
++++ b/Telegram/NotificationService/Sources/NotificationService.swift
+@@ -812,11 +812,7 @@
+ 
+         let appGroupName = "group.\(baseAppBundleId)"
+         try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-
+-        guard let appGroupUrl = maybeAppGroupUrl else {
+-            return nil
+-        }
++        let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+ 
+         // GHOST: Ghostgram core and the shared part of the features, before any account opens (FOUNDATION_SPEC §2)
+         ggNotificationServiceDidStart(appGroupPath: appGroupUrl.path)
+diff --git a/Telegram/Share/ShareRootController.swift b/Telegram/Share/ShareRootController.swift
+--- a/Telegram/Share/ShareRootController.swift
++++ b/Telegram/Share/ShareRootController.swift
+@@ -37,11 +37,7 @@
+             
+             let appGroupName = "group.\(baseAppBundleId)"
+             try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+-            let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-            
+-            guard let appGroupUrl = maybeAppGroupUrl else {
+-                return
+-            }
++            let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+             
+             let rootPath = appGroupUrl.path + "/telegram-data"
+             
+diff --git a/Telegram/SiriIntents/IntentHandler.swift b/Telegram/SiriIntents/IntentHandler.swift
+--- a/Telegram/SiriIntents/IntentHandler.swift
++++ b/Telegram/SiriIntents/IntentHandler.swift
+@@ -71,9 +71,7 @@
+     let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
+     
+     let appGroupName = "group.\(baseAppBundleId)"
+-    guard let appGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) else {
+-        return nil
+-    }
++    let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+     
+     let rootPath = rootPathForBasePath(appGroupUrl.path)
+     performAppGroupUpgrades(appGroupPath: appGroupUrl.path, rootPath: rootPath)
+diff --git a/Telegram/WidgetKitWidget/TodayViewController.swift b/Telegram/WidgetKitWidget/TodayViewController.swift
+--- a/Telegram/WidgetKitWidget/TodayViewController.swift
++++ b/Telegram/WidgetKitWidget/TodayViewController.swift
+@@ -84,12 +84,7 @@
+     
+     let appGroupName = "group.\(baseAppBundleId)"
+     try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .appExtension))
+-    let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-    
+-    guard let appGroupUrl = maybeAppGroupUrl else {
+-        completion(Timeline(entries: [SimpleEntry(date: entryDate, contents: .recent)], policy: .atEnd))
+-        return
+-    }
++    let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+     
+     let rootPath = rootPathForBasePath(appGroupUrl.path)
+     
+diff --git a/submodules/BuildConfig/Sources/BuildConfig.m b/submodules/BuildConfig/Sources/BuildConfig.m
+--- a/submodules/BuildConfig/Sources/BuildConfig.m
++++ b/submodules/BuildConfig/Sources/BuildConfig.m
+@@ -253,6 +253,11 @@
+     };
+     SecKeyRef privateKey = NULL;
+     OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, (CFTypeRef *)&privateKey);
++    if (status == errSecMissingEntitlement) {
++        NSMutableDictionary *fallback = [query mutableCopy];
++        [fallback removeObjectForKey:(id)kSecAttrAccessGroup];
++        status = SecItemCopyMatching((__bridge CFDictionaryRef)fallback, (CFTypeRef *)&privateKey);
++    }
+     if (status != errSecSuccess) {
+         return nil;
+     }
+@@ -293,7 +298,12 @@
+         (id)kSecAttrAccessGroup: (id)accessGroup
+     };
+     OSStatus status = SecItemDelete((__bridge CFDictionaryRef)query);
+-    if (status != errSecSuccess) {
++    if (status == errSecMissingEntitlement) {
++        NSMutableDictionary *fallback = [query mutableCopy];
++        [fallback removeObjectForKey:(id)kSecAttrAccessGroup];
++        status = SecItemDelete((__bridge CFDictionaryRef)fallback);
++    }
++    if (status != errSecSuccess && status != errSecItemNotFound) {
+         return false;
+     }
+     return true;
+@@ -329,11 +339,24 @@
+     CFErrorRef error = NULL;
+     SecKeyRef privateKey = SecKeyCreateRandomKey((__bridge CFDictionaryRef)attributes, &error);
+     if (!privateKey) {
++        NSError *err = error ? CFBridgingRelease(error) : nil;
++        error = NULL;
++        if (err != nil && err.code == errSecMissingEntitlement) {
++            NSMutableDictionary *fallback = [attributes mutableCopy];
++            NSMutableDictionary *privateAttrs = [fallback[(id)kSecPrivateKeyAttrs] mutableCopy];
++            [privateAttrs removeObjectForKey:(id)kSecAttrAccessGroup];
++            fallback[(id)kSecPrivateKeyAttrs] = privateAttrs;
++            privateKey = SecKeyCreateRandomKey((__bridge CFDictionaryRef)fallback, &error);
++        }
++    }
++    if (!privateKey) {
+         if (access) {
+             CFRelease(access);
+         }
+         
+-        __unused NSError *err = CFBridgingRelease(error);
++        if (error) {
++            CFRelease(error);
++        }
+         return nil;
+     }
+     
+diff --git a/submodules/LocalAuth/Sources/LocalAuth.swift b/submodules/LocalAuth/Sources/LocalAuth.swift
+--- a/submodules/LocalAuth/Sources/LocalAuth.swift
++++ b/submodules/LocalAuth/Sources/LocalAuth.swift
+@@ -203,7 +203,12 @@
+         ]
+         
+         var maybePrivateKey: CFTypeRef?
+-        let status = SecItemCopyMatching(query as CFDictionary, &maybePrivateKey)
++        var status = SecItemCopyMatching(query as CFDictionary, &maybePrivateKey)
++        if status == errSecMissingEntitlement {
++            var fallback = query
++            fallback.removeValue(forKey: kSecAttrAccessGroup as String)
++            status = SecItemCopyMatching(fallback as CFDictionary, &maybePrivateKey)
++        }
+         if status != errSecSuccess {
+             return nil
+         }
+@@ -244,8 +249,13 @@
+             kSecAttrAccessGroup as String: accessGroup
+         ]
+         
+-        let status = SecItemDelete(query as CFDictionary)
+-        if status != errSecSuccess {
++        var status = SecItemDelete(query as CFDictionary)
++        if status == errSecMissingEntitlement {
++            var fallback = query
++            fallback.removeValue(forKey: kSecAttrAccessGroup as String)
++            status = SecItemDelete(fallback as CFDictionary)
++        }
++        if status != errSecSuccess && status != errSecItemNotFound {
+             return false
+         }
+         return true
+@@ -278,7 +288,18 @@
+             ] as [String: Any]
+         ]
+         var error: Unmanaged<CFError>?
+-        let maybePrivateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error)
++        var maybePrivateKey = SecKeyCreateRandomKey(attributes as CFDictionary, &error)
++        if maybePrivateKey == nil {
++            let creationError = error?.takeRetainedValue()
++            error = nil
++            if (creationError as NSError?)?.code == Int(errSecMissingEntitlement) {
++                var fallback = attributes
++                var privateAttrs = fallback[kSecPrivateKeyAttrs as String] as? [String: Any] ?? [:]
++                privateAttrs.removeValue(forKey: kSecAttrAccessGroup as String)
++                fallback[kSecPrivateKeyAttrs as String] = privateAttrs
++                maybePrivateKey = SecKeyCreateRandomKey(fallback as CFDictionary, &error)
++            }
++        }
+         if let error {
+             error.release()
+         }
+diff --git a/submodules/PasscodeCore/Sources/Passcode.swift b/submodules/PasscodeCore/Sources/Passcode.swift
+--- a/submodules/PasscodeCore/Sources/Passcode.swift
++++ b/submodules/PasscodeCore/Sources/Passcode.swift
+@@ -109,6 +109,38 @@
+     func read(_ account: String, context: LAContext?) throws -> Data?
+     func write(_ data: Data, account: String, biometric: Bool) throws
+     func remove(_ account: String) throws
++}
++
++/// Whether `group` can be named in `kSecAttrAccessGroup`. Cached: the probe is a keychain
++/// round trip and every credential read asks.
++enum PasscodeKeychainGroupProbe {
++    private static let lock = NSLock()
++    private static var cache: [String: Bool] = [:]
++
++    static func isUsable(_ group: String) -> Bool {
++        self.lock.lock()
++        if let cached = self.cache[group] {
++            self.lock.unlock()
++            return cached
++        }
++        self.lock.unlock()
++
++        let query: [String: Any] = [
++            kSecClass as String: kSecClassGenericPassword,
++            kSecAttrAccount as String: "org.telegram.passcode.group-probe",
++            kSecAttrService as String: "org.telegram.passcode.group-probe",
++            kSecAttrAccessGroup as String: group,
++            kSecReturnAttributes as String: true,
++            kSecMatchLimit as String: kSecMatchLimitOne
++        ]
++        var result: CFTypeRef?
++        let status = SecItemCopyMatching(query as CFDictionary, &result)
++        let usable = status != errSecMissingEntitlement
++        self.lock.lock()
++        self.cache[group] = usable
++        self.lock.unlock()
++        return usable
++    }
+ }
+ 
+ @available(macOS 10.15, *)
+@@ -124,7 +156,13 @@
+             kSecAttrSynchronizable as String: false
+         ]
+         #if !os(macOS)
+-        query[kSecAttrAccessGroup as String] = try account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup()
++        // A free Apple ID profile has no keychain-access-groups entry for `group.<bundle>`.
++        // Asking for that group makes every SecItem call fail, so omit it and use the
++        // app's default access group.
++        let requested = try? (account.hasPrefix("biometric.") ? self.environment.privateAccessGroup() : self.environment.sharedAccessGroup())
++        if let requested, PasscodeKeychainGroupProbe.isUsable(requested) {
++            query[kSecAttrAccessGroup as String] = requested
++        }
+         #endif
+         return query
+     }
+diff --git a/submodules/TelegramCore/Sources/Account/AccountManager.swift b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+--- a/submodules/TelegramCore/Sources/Account/AccountManager.swift
++++ b/submodules/TelegramCore/Sources/Account/AccountManager.swift
+@@ -261,6 +261,31 @@
+     let _ = declaredEncodables
+ }
+ 
++/// Directory name under Application Support used when the process has no app-group entitlement
++/// (a free Apple ID sideload strips the group). The main app and an extension each resolve this
++/// inside their own sandbox; they do not see each other's fallback.
++public let sideloadAppGroupDirectoryName = "telegram-app-group"
++
++public func storageContainerURL(appGroupContainer: URL?, applicationSupport: URL) -> URL {
++    if let appGroupContainer {
++        return appGroupContainer
++    }
++    return applicationSupport.appendingPathComponent(sideloadAppGroupDirectoryName)
++}
++
++/// The shared app-group container, or Application Support/`telegram-app-group` when
++/// `containerURL(forSecurityApplicationGroupIdentifier:)` is nil.
++public func resolvedAppGroupContainerURL(groupIdentifier: String) -> URL {
++    let groupContainer = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier)
++    let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
++        ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++    let url = storageContainerURL(appGroupContainer: groupContainer, applicationSupport: applicationSupport)
++    if groupContainer == nil {
++        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
++    }
++    return url
++}
++
+ public func rootPathForBasePath(_ appGroupPath: String) -> String {
+     return appGroupPath + "/telegram-data"
+ }
+diff --git a/submodules/TelegramCore/Tests/SideloadStorageContainerTests.swift b/submodules/TelegramCore/Tests/SideloadStorageContainerTests.swift
+new file mode 100644
+--- /dev/null
++++ b/submodules/TelegramCore/Tests/SideloadStorageContainerTests.swift
+@@ -0,0 +1,18 @@
++import XCTest
++@testable import TelegramCore
++
++final class SideloadStorageContainerTests: XCTestCase {
++    func testUsesTheAppGroupWhenTheContainerExists() {
++        let group = URL(fileURLWithPath: "/group")
++        let support = URL(fileURLWithPath: "/support")
++        XCTAssertEqual(storageContainerURL(appGroupContainer: group, applicationSupport: support), group)
++    }
++
++    func testFallsBackToApplicationSupportWhenTheAppGroupIsMissing() {
++        let support = URL(fileURLWithPath: "/support")
++        XCTAssertEqual(
++            storageContainerURL(appGroupContainer: nil, applicationSupport: support),
++            support.appendingPathComponent(sideloadAppGroupDirectoryName)
++        )
++    }
++}
+diff --git a/submodules/TelegramUI/Sources/AppDelegate.swift b/submodules/TelegramUI/Sources/AppDelegate.swift
+--- a/submodules/TelegramUI/Sources/AppDelegate.swift
++++ b/submodules/TelegramUI/Sources/AppDelegate.swift
+@@ -310,7 +310,12 @@
+         let appGroupName = "group.\(baseAppBundleId)"
+ 
+         let configuration = URLSessionConfiguration.background(withIdentifier: identifier)
+-        configuration.sharedContainerIdentifier = appGroupName
++        // A background session whose shared container is an app group the process is not
++        // entitled to never delivers its events. Omit the identifier and keep the session
++        // in this process's sandbox.
++        if FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) != nil {
++            configuration.sharedContainerIdentifier = appGroupName
++        }
+         configuration.isDiscretionary = false
+         let session = URLSession(configuration: configuration, delegate: self, delegateQueue: .main)
+         self.urlSessions.append(session)
+@@ -566,7 +571,10 @@
+         try! PasscodeEnvironment.shared.configure(PasscodeConfiguration(appGroupIdentifier: appGroupName, processRole: .mainApp, biometricKeychainService: walletBiometricKeychainService), privateAccessGroup: {
+             BuildConfig.keychainAccessGroup(baseAppBundleId: baseAppBundleId)
+         })
+-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
++        // GHOST: a free Apple ID sideload has no app group. containerURL is nil and the
++        // previous "Error 2" return left a black window. Store accounts in this process's
++        // own Application Support instead.
++        let appGroupUrl = resolvedAppGroupContainerURL(groupIdentifier: appGroupName)
+         
+         let buildConfig = BuildConfig(baseAppBundleId: baseAppBundleId)
+         self.buildConfig = buildConfig
+@@ -689,10 +697,6 @@
+             networkEngineFactory: RustNetworkEngineFactory()
+         )
+         
+-        guard let appGroupUrl = maybeAppGroupUrl else {
+-            self.mainWindow?.presentNative(UIAlertController(title: nil, message: "Error 2", preferredStyle: .alert))
+-            return true
+-        }
+         // GHOST: Ghostgram core and feature modules, before the AccountManager and the accounts (FOUNDATION_SPEC §2)
+         ggApplicationDidLaunch(appGroupPath: appGroupUrl.path)
+         
+diff --git a/submodules/WidgetItems/Sources/WidgetItems.swift b/submodules/WidgetItems/Sources/WidgetItems.swift
+--- a/submodules/WidgetItems/Sources/WidgetItems.swift
++++ b/submodules/WidgetItems/Sources/WidgetItems.swift
+@@ -363,10 +363,16 @@
+         let baseAppBundleId = String(appBundleIdentifier[..<lastDotRange.lowerBound])
+         
+         let appGroupName = "group.\(baseAppBundleId)"
+-        let maybeAppGroupUrl = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName)
+-        
+-        guard let appGroupUrl = maybeAppGroupUrl else {
+-            return WidgetPresentationData.default
++        let appGroupUrl: URL
++        if let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupName) {
++            appGroupUrl = container
++        } else {
++            // No app group (sideload). This process cannot see the host app's container;
++            // read its own Application Support and fall through to the default strings
++            // when nothing has been written there.
++            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
++                ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++            appGroupUrl = base.appendingPathComponent("telegram-app-group")
+         }
+         
+         let rootPath = rootPathForBasePath(appGroupUrl.path)

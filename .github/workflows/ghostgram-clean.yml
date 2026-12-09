@@ -1,4 +1,4 @@
-name: Clean Ghostgram 13.5 for iPhone
+name: Ghostgram 13.5 sideload App Group fix
 on:
   workflow_dispatch:
   push:
@@ -35,6 +35,19 @@ jobs:
           printf 'APP_VERSION=%s\nBAZEL_VERSION=%s\n' "$app_version" "$bazel_version" >> "$GITHUB_ENV"
           cp build-system/ghostgram-configuration.example.json build-system/ghostgram-configuration.json
           GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
+      - name: Read approved sideload patch
+        uses: actions/checkout@v4
+        with:
+          path: sideload-input
+          persist-credentials: false
+      - name: Apply verified App Group fallback
+        run: |
+          set -euo pipefail
+          patch="$GITHUB_WORKSPACE/sideload-input/.github/patches/ghostgram-13.5-appgroup.patch"
+          git -C source apply --check "$patch"
+          git -C source apply "$patch"
+          grep -q 'let appGroupUrl = resolvedAppGroupContainerURL' source/submodules/TelegramUI/Sources/AppDelegate.swift
+          grep -q 'sideloadAppGroupDirectoryName' source/submodules/TelegramCore/Sources/Account/AccountManager.swift
       - name: Honor the unsigned build flag when collecting bundles
         working-directory: source
         run: |
@@ -93,13 +106,19 @@ jobs:
           payload = pathlib.Path(sys.argv[1])
           destination = pathlib.Path(sys.argv[2])
           app, = list(payload.glob('*.app'))
-          for bundle in [app, *sorted(app.glob('PlugIns/*.appex'))]:
+          # Standalone sideload target: extensions cannot share the private fallback.
+          import shutil
+          for dirname in ("PlugIns", "Watch"):
+              child = app / dirname
+              if child.is_dir():
+                  shutil.rmtree(child)
+          for bundle in [app]:
               info = plistlib.loads((bundle / 'Info.plist').read_bytes())
               binary = bundle / info['CFBundleExecutable']
               assert subprocess.check_output(['xcrun', 'lipo', '-archs', binary], text=True).strip() == 'arm64'
               assert 'platform IOS' in ' '.join(subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True).split())
               print(bundle.name, info['CFBundleIdentifier'])
-          assert (app / "PlugIns").is_dir()
+          assert not (app / "PlugIns").exists() and not (app / "Watch").exists()
           mach_o_magic = {bytes.fromhex(value) for value in ('cffaedfe', 'feedfacf', 'cefaedfe', 'feedface', 'cafebabe', 'cafebabf')}
           for path in payload.rglob('*'):
               if path.is_symlink() or not path.is_file() or path.suffix == '.class':
@@ -155,12 +174,12 @@ jobs:
           ipa=$(find "$GITHUB_WORKSPACE/artifacts" -maxdepth 1 -name '*.ipa' -type f)
           test -f "$ipa"
           "$OPENSSL" cms -encrypt -binary -aes-256-gcm -outform DER \
-            -in "$ipa" -out "$GITHUB_WORKSPACE/artifacts/Ghostgram-13.5.ipa.cms" "$RUNNER_TEMP/transfer-cert.pem"
+            -in "$ipa" -out "$GITHUB_WORKSPACE/artifacts/Ghostgram-13.5-appgroup.ipa.cms" "$RUNNER_TEMP/transfer-cert.pem"
       - name: Upload encrypted IPA only
         uses: actions/upload-artifact@v4
         with:
-          name: ghostgram-13.5-sealed
-          path: artifacts/Ghostgram-13.5.ipa.cms
+          name: ghostgram-13.5-appgroup-sealed
+          path: artifacts/Ghostgram-13.5-appgroup.ipa.cms
           if-no-files-found: error
           compression-level: 0
           retention-days: 1
