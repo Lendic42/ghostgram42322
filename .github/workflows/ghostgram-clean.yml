@@ -1,0 +1,166 @@
+name: Clean Ghostgram 13.5 for iPhone
+on:
+  workflow_dispatch:
+  push:
+    branches: [astra/ghostgram-clean-135]
+    paths: [.github/workflows/ghostgram-clean.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 180
+    env:
+      BUILD_TARGET: Ghostgram
+      UPSTREAM_COMMIT: 3d21282cdfde03d8f0abf18cb98a35954b87b256
+    steps:
+      - name: Verify Apple Silicon and Xcode 27.1
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          export DEVELOPER_DIR=/Applications/Xcode_27.1.app/Contents/Developer
+          xcodebuild -version | grep -Fx 'Xcode 27.1'
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+      - name: Checkout only upstream Ghostgram and apply its build patches
+        run: |
+          set -euo pipefail
+          git init source
+          git -C source remote add origin https://github.com/ichmagmaus111/ghostgram.git
+          git -C source fetch --depth 1 origin "$UPSTREAM_COMMIT"
+          git -C source checkout --detach FETCH_HEAD
+          test "$(git -C source rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+          git -C source submodule update --init --recursive --depth 1 --jobs 8
+          cd source
+          read -r app_version bazel_version < <(python3 -c 'import json; d=json.load(open("versions.json")); assert d["xcode"]=="27.1"; print(d["app"],d["bazel"].split(":")[0])')
+          printf 'APP_VERSION=%s\nBAZEL_VERSION=%s\n' "$app_version" "$bazel_version" >> "$GITHUB_ENV"
+          cp build-system/ghostgram-configuration.example.json build-system/ghostgram-configuration.json
+          GG_PATCHES_ONLY=1 bash build-system/GGBuild.sh
+      - name: Honor the unsigned build flag when collecting bundles
+        working-directory: source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          path = Path('build-system/bazel-rules/rules_apple/apple/internal/ios_rules.bzl')
+          source = path.read_text()
+          for name in ('_ios_application_impl', '_ios_extension_impl'):
+              pattern = rf'(^def {name}\(ctx\):\n(?:(?!^def ).)*?^    if platform_prerequisites.platform.is_device)(:\n        processor_partials.append\(\n            partials.provisioning_profile_partial\()'
+              source, count = re.subn(pattern, r'\1 and "disable_legacy_signing" not in features\2', source, count=1, flags=re.M | re.S)
+              assert count == 1, name
+          path.write_text(source)
+          PY
+      - name: Compile iPhoneOS arm64
+        id: compile
+        working-directory: source
+        run: |
+          set -euo pipefail
+          bazel_version="$BAZEL_VERSION"
+          bazel_binary="$RUNNER_TEMP/bazel-$bazel_version"
+          curl --retry 3 -fsSL "https://releases.bazel.build/$bazel_version/release/bazel-$bazel_version-darwin-arm64" -o "$bazel_binary"
+          curl --retry 3 -fsSL "https://releases.bazel.build/$bazel_version/release/bazel-$bazel_version-darwin-arm64.sha256" -o "$bazel_binary.sha256"
+          expected=$(awk '{print $1; exit}' "$bazel_binary.sha256")
+          printf '%s  %s\n' "$expected" "$bazel_binary" | shasum -a 256 -c -
+          chmod +x "$bazel_binary"
+          config=build-input/configuration-repository
+          mkdir -p "$config/provisioning"
+          touch "$config/BUILD" "$config/WORKSPACE" "$config/provisioning/BUILD"
+          printf 'module(name = "build_configuration")\n' > "$config/MODULE.bazel"
+          python3 - <<'PYCONFIG'
+          import json, os, re
+          from pathlib import Path
+          s = Path("build-system/example-configuration/variables.bzl").read_text()
+          fields = dict(bundle_id="org.ghostgram.app", is_appstore_build="false",
+                        appstore_id="0", premium_iap_product_id="")
+          for key, value in fields.items():
+              s, n = re.subn(r"^telegram_" + key + r"\s*=.*$", lambda _: "telegram_" + key + " = " + json.dumps(value), s, count=1, flags=re.M)
+              assert n == 1, key
+          s = re.sub(r"^telegram_enable_(siri|icloud)\s*=.*$", lambda m: "telegram_enable_" + m[1] + " = False", s, flags=re.M)
+          Path("build-input/configuration-repository/variables.bzl").write_text(s)
+          PYCONFIG
+          printf '\ntelegram_bazel_path = "%s"\ntelegram_use_xcode_managed_codesigning = False\n' "$bazel_binary" >> "$config/variables.bzl"
+          "$bazel_binary" version
+          "$bazel_binary" --output_user_root="$RUNNER_TEMP/telegram-bazel" build //Telegram:Telegram \
+            --//Telegram:disableProvisioningProfiles --features=disable_legacy_signing \
+            --ios_multi_cpus=arm64 --watchos_cpus=arm64_32 --jobs=2 --compilation_mode=dbg --verbose_failures
+      - name: Verify and package the unsigned IPA
+        working-directory: source
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+          ditto -x -k bazel-bin/Telegram/Telegram.ipa "$RUNNER_TEMP/ipa"
+          python3 - "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/artifacts/$BUILD_TARGET-$APP_VERSION-unsigned-iphone-arm64.ipa" <<'PY'
+          import pathlib, plistlib, subprocess, sys, zipfile
+          payload = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2])
+          app, = list(payload.glob('*.app'))
+          for bundle in [app, *sorted(app.glob('PlugIns/*.appex'))]:
+              info = plistlib.loads((bundle / 'Info.plist').read_bytes())
+              binary = bundle / info['CFBundleExecutable']
+              assert subprocess.check_output(['xcrun', 'lipo', '-archs', binary], text=True).strip() == 'arm64'
+              assert 'platform IOS' in ' '.join(subprocess.check_output(['xcrun', 'vtool', '-show-build', binary], text=True).split())
+              print(bundle.name, info['CFBundleIdentifier'])
+          assert (app / "PlugIns").is_dir()
+          mach_o_magic = {bytes.fromhex(value) for value in ('cffaedfe', 'feedfacf', 'cefaedfe', 'feedface', 'cafebabe', 'cafebabf')}
+          for path in payload.rglob('*'):
+              if path.is_symlink() or not path.is_file() or path.suffix == '.class':
+                  continue
+              with path.open('rb') as binary:
+                  if binary.read(4) not in mach_o_magic:
+                      continue
+              def has_signature():
+                  return 'LC_CODE_SIGNATURE' in subprocess.check_output(['xcrun', 'otool', '-l', path], text=True)
+              if has_signature():
+                  signing = subprocess.run(['codesign', '-dvv', path], capture_output=True, text=True, check=True).stderr
+                  assert 'Signature=adhoc' in signing, path
+                  subprocess.run(['codesign', '--remove-signature', path], check=True)
+                  assert not has_signature(), path
+          subprocess.run(['ditto', '-c', '-k', '--norsrc', '--noextattr', '--keepParent', payload, destination], check=True)
+          with zipfile.ZipFile(destination) as ipa:
+              assert ipa.testzip() is None
+              assert not any('_CodeSignature' in pathlib.PurePosixPath(name).parts or name.endswith('embedded.mobileprovision') for name in ipa.namelist())
+          PY
+          shasum -a 256 "$GITHUB_WORKSPACE/artifacts/"*.ipa
+      - name: Encrypt IPA before uploading to GitHub
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/transfer-cert.pem" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIIEITCCAomgAwIBAgIUfDxsQkJs14W0i2wibly+fu9xx4wwDQYJKoZIhvcNAQEL
+          BQAwIDEeMBwGA1UEAwwVR2hvc3RncmFtLUNJLWFydGlmYWN0MB4XDTI2MTIwOTA4
+          NDg1OFoXDTI2MTIxNjA4NDg1OFowIDEeMBwGA1UEAwwVR2hvc3RncmFtLUNJLWFy
+          dGlmYWN0MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAoBM5sM6MMiby
+          zFa393Lq///LmgZlLG2Z9QgbNY+9Hj/1h1C+uaiFM/5oy3KIXhXDomx1CLfaHe/m
+          ajrAT4tveehUUxWRC4dIGy4MHnWrv9RUemBJ41NYjDKgS1Fv7GpIlmaVLKX7mqdK
+          jGOptib1C1QF4Vl/2kPweJhvNVoCvzknBagPxKb0aQLeZ72cTJPq/oAkrJZx/1Xg
+          s3dJOfTML5qoH1+nCv5JnrFm4Kgf/YvhIg4tAGWRCvSUhfK/mU4GNNl1u0RMkBak
+          LNxxihle8d6coQ64U695EBxdDEI9SVKg4zgTLWAtDo6y6szO26LwPBceAzP2RMrd
+          bCD+W+jUc5BueHAHGthr4pR/b0zsRUL2ipYOLkY2Bf64oqAUzZJSRUw0u3pNLwhq
+          /oIz3jLaoPQD/3ucTnh9ZQbFiNglpjDxYE4amPihmL7VNFwgtF1Q8kgTLesFrkv6
+          X0TOjZ7/fRxSI2+nzdg8v42QX8JWYL0fHdmJ/qlGwHqT0hF36b3jAgMBAAGjUzBR
+          MB0GA1UdDgQWBBTBJZH2lUp51MbPHEERqbYDu9kcijAfBgNVHSMEGDAWgBTBJZH2
+          lUp51MbPHEERqbYDu9kcijAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUA
+          A4IBgQB7yvodEFGQrT/u2Sg6UOwtlMt4B1IkMeyCaOLvfBioRU5z7rtiH2I2vEjn
+          BxirgBoxLg2vfYVsOCcongg1KrBa1Cwv5wSE2+/GB+ipnE4Yo/a11HX0dJQ7NC8S
+          ZRwUO11a3o4PUu34Fy9Wxbp9YYCEjv6zU04Cp32oC8qPBjpWt7UFXZs+GTg1Nd18
+          /lIp8fpHhTLUmjQSZRPqNwhOmI9e4/XpoHNjf7YCftFWlfFLrYogCIobhXFWbAUz
+          UZYRaO0pvCVZ88rOZdadplct5ncfUDY+E6W7WJAWA7g5zm8LhObnQhs/SXNpcXRm
+          NbdwcdlTs+WjIXZlwBpK4rd77ToG+RynFwl5KWyOKlHAJTydib9LrO8AZlSQ9tjY
+          pUWeOmGD3tNWccotroU/uLD9kShpHEmCOA8VDGIQwZ3cDwJNdAikrWXc9QFwDzPm
+          /jRz41rve0OSP8EWcng3HeZZGND+oQFtMMDTkHhCT7JrQZSCn1Wsee2ArCVhZPO/
+          i8xVOUc=
+          -----END CERTIFICATE-----
+          CERT
+          OPENSSL=/opt/homebrew/opt/openssl@3/bin/openssl
+          test -x "$OPENSSL"
+          ipa=$(find "$GITHUB_WORKSPACE/artifacts" -maxdepth 1 -name '*.ipa' -type f)
+          test -f "$ipa"
+          "$OPENSSL" cms -encrypt -binary -aes-256-gcm -outform DER \
+            -in "$ipa" -out "$GITHUB_WORKSPACE/artifacts/Ghostgram-13.5.ipa.cms" "$RUNNER_TEMP/transfer-cert.pem"
+      - name: Upload encrypted IPA only
+        uses: actions/upload-artifact@v4
+        with:
+          name: ghostgram-13.5-sealed
+          path: artifacts/Ghostgram-13.5.ipa.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
